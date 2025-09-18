@@ -5,6 +5,9 @@ from l2m_utils import (
     fetch_repo_zip,
     detect_languages_in_zip,
     modernize_code_in_zip,
+    llm_analyze_code,
+    llm_modernize_code,
+    detect_model_from_key,
 )
 import io
 import zipfile
@@ -16,14 +19,15 @@ st.title("Legacy Code Modernization")
 with st.expander("1. API Key Configuration & Cost Estimation", expanded=True):
     st.write("Enter your API key to enable model-based modernization (supports OpenAI, Gemini, Claude, etc.).")
     api_key = st.text_input("API Key", type="password")
-    model_choice = st.selectbox("Model", ["openai", "gemini", "claude", "mock"], index=3)
+    auto_model = detect_model_from_key(api_key) if api_key else "mock"
+    st.write(f"Detected model: {auto_model}")
     if st.button("Verify & Estimate"):
-        ok, msg = validate_api_key(api_key, model_choice)
+        ok, msg = validate_api_key(api_key, auto_model)
         if not ok:
             st.error(msg)
         else:
-            st.success("API key verified (mock).")
-            est = estimate_cost_and_confidence(model_choice)
+            st.success(f"API key verified for {auto_model}.")
+            est = estimate_cost_and_confidence(api_key)
             st.json(est)
 
 st.write("---")
@@ -34,7 +38,9 @@ with st.expander("2. Source Code Input & Analysis", expanded=True):
     upload = st.file_uploader("Or upload ZIP", type=["zip"])
 
     if st.button("Analyze"):
-        if not repo_url and not upload:
+        if not api_key:
+            st.error("Enter your API key first.")
+        elif not repo_url and not upload:
             st.error("Provide a repository URL or upload a ZIP file.")
         else:
             zip_bytes = None
@@ -49,23 +55,57 @@ with st.expander("2. Source Code Input & Analysis", expanded=True):
                 zip_bytes = upload.read()
 
             if zip_bytes:
-                langs = detect_languages_in_zip(io.BytesIO(zip_bytes))
-                st.write("Detected languages:", ", ".join(langs) if langs else "Unknown")
-                est = estimate_cost_and_confidence(model_choice, repo_size_bytes=len(zip_bytes))
+                # Extract up to 5 code samples for analysis
+                code_samples = []
+                with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
+                    for info in z.infolist():
+                        if info.filename.lower().endswith(('.py', '.js', '.java', '.ts', '.cpp', '.c', '.cs')):
+                            try:
+                                content = z.read(info.filename).decode('utf-8', errors='ignore')
+                                code_samples.append((info.filename, content))
+                            except Exception:
+                                continue
+                        if len(code_samples) >= 5:
+                            break
+                st.info("Sending code samples to LLM for analysis...")
+                analysis = llm_analyze_code(api_key, code_samples)
+                st.write("LLM Analysis Result:")
+                st.json(analysis)
+                est = estimate_cost_and_confidence(api_key, repo_size_bytes=len(zip_bytes))
                 st.json(est)
                 st.session_state["zip_bytes"] = zip_bytes
+                st.session_state["analysis"] = analysis
 
 st.write("---")
 
 with st.expander("3. Modernization Output & Review", expanded=True):
-    st.write("Click Modernize to run a safe, local modernization pass (demo). This does not call external LLMs in the demo mode.")
+    st.write("Click Modernize to use the selected LLM to modernize your code.")
     if st.button("Modernize"):
-        if "zip_bytes" not in st.session_state:
+        if not api_key:
+            st.error("Enter your API key first.")
+        elif "zip_bytes" not in st.session_state:
             st.error("Analyze a repo first (use Analyze to load a ZIP or repo).")
         else:
-            st.info("Running modernization (demo: lib2to3 for Python files)...")
-            out_zip = modernize_code_in_zip(io.BytesIO(st.session_state["zip_bytes"]))
-            st.session_state["out_zip"] = out_zip.getvalue()
+            st.info("Sending code files to LLM for modernization...")
+            # Extract code samples
+            code_samples = []
+            with zipfile.ZipFile(io.BytesIO(st.session_state["zip_bytes"])) as z:
+                for info in z.infolist():
+                    if info.filename.lower().endswith(('.py', '.js', '.java', '.ts', '.cpp', '.c', '.cs')):
+                        try:
+                            content = z.read(info.filename).decode('utf-8', errors='ignore')
+                            code_samples.append((info.filename, content))
+                        except Exception:
+                            continue
+            # Send to LLM for modernization
+            modernized = llm_modernize_code(api_key, code_samples)
+            # Create output ZIP
+            out_io = io.BytesIO()
+            with zipfile.ZipFile(out_io, mode='w') as out_zip:
+                for fn, content in modernized:
+                    out_zip.writestr(fn, content)
+            out_io.seek(0)
+            st.session_state["out_zip"] = out_io.getvalue()
             with zipfile.ZipFile(io.BytesIO(st.session_state["out_zip"])) as z:
                 files = z.namelist()
             st.write(f"Modernization produced {len(files)} files")
